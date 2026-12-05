@@ -13,6 +13,7 @@ fn create_test_config(upstream_url: String) -> Config {
         }],
         listen_addr: std::net::SocketAddr::from(([0, 0, 0, 0], 3000)),
         metrics: None,
+        classifier: None,
     }
 }
 

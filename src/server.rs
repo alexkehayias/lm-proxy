@@ -100,6 +100,7 @@ mod tests {
             }],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         }
     }
 
@@ -125,6 +126,7 @@ mod tests {
                 url: "http://localhost:9090/metrics".to_string(),
                 secret: "test-secret".to_string(),
             }),
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);

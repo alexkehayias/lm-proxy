@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 /// A named upstream target
 #[derive(Debug, Clone)]
@@ -25,11 +26,58 @@ pub struct MetricsConfig {
     pub secret: String,
 }
 
+/// Wire protocol used for the auto-mode classifier call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassifierProtocol {
+    /// OpenAI-compatible `POST {base}/chat/completions`.
+    OpenAi,
+    /// Anthropic Messages `POST {base}/messages`.
+    Anthropic,
+}
+
+impl ClassifierProtocol {
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAi => "/chat/completions",
+            Self::Anthropic => "/messages",
+        }
+    }
+}
+
+impl FromStr for ClassifierProtocol {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "openai" | "open-ai" => Ok(Self::OpenAi),
+            "anthropic" => Ok(Self::Anthropic),
+            other => Err(format!(
+                "unknown classifier protocol '{other}' (expected 'openai' or 'anthropic')"
+            )),
+        }
+    }
+}
+
+/// Where to send Claude Code auto-mode classifier requests.
+///
+/// `base_url` already includes the API version segment (e.g.
+/// `https://api.openai.com/v1`), matching the `--upstream` convention; the
+/// protocol endpoint is appended to it.
+#[derive(Debug, Clone)]
+pub struct ClassifierConfig {
+    pub model: String,
+    pub base_url: String,
+    pub protocol: ClassifierProtocol,
+    pub api_key: Option<String>,
+    pub timeout: Duration,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub upstreams: Vec<Upstream>,
     pub listen_addr: SocketAddr,
     pub metrics: Option<MetricsConfig>,
+    pub classifier: Option<ClassifierConfig>,
 }
 
 impl Config {
@@ -71,15 +119,54 @@ pub struct Args {
     /// receiving proxy). Required when --metrics-url is set.
     #[arg(long)]
     pub metrics_secret: Option<String>,
+
+    /// Model that answers Claude Code auto-mode safety checks. Setting this
+    /// enables server-side auto mode for requests that carry `safeguards`.
+    #[arg(long)]
+    pub classifier_model: Option<String>,
+
+    /// Where the classifier call goes: the name of a configured --upstream, or
+    /// a base URL such as https://api.openai.com/v1. Defaults to the "default"
+    /// upstream (or the only upstream when there is exactly one).
+    #[arg(long)]
+    pub classifier_upstream: Option<String>,
+
+    /// API key for the classifier upstream. When omitted the incoming
+    /// request's Authorization / x-api-key headers are reused.
+    #[arg(long)]
+    pub classifier_api_key: Option<String>,
+
+    /// Classifier wire protocol: "openai" (chat completions) or "anthropic"
+    /// (Messages API).
+    #[arg(long, default_value = "openai")]
+    pub classifier_protocol: String,
+
+    /// Maximum seconds to wait for the classifier before marking tool calls
+    /// unavailable with reason "timeout".
+    #[arg(long, default_value_t = 30)]
+    pub classifier_timeout_secs: u64,
 }
 
 impl Args {
     /// Convert CLI args to Config
     pub fn into_config(self) -> Result<Config, Box<dyn std::error::Error>> {
-        let listen_addr_str = format!("{}:{}", self.host, self.port);
+        let Args {
+            upstream,
+            host,
+            port,
+            metrics_url,
+            metrics_secret,
+            classifier_model,
+            classifier_upstream,
+            classifier_api_key,
+            classifier_protocol,
+            classifier_timeout_secs,
+        } = self;
+
+        let listen_addr_str = format!("{}:{}", host, port);
         let listen_addr = SocketAddr::from_str(&listen_addr_str)?;
 
-        let upstreams = if self.upstream.is_empty() {
+        let upstreams = if upstream.is_empty() {
             vec![Upstream {
                 name: "default".to_string(),
                 url: "https://api.openai.com/v1".to_string(),
@@ -87,7 +174,7 @@ impl Args {
         } else {
             let mut seen = std::collections::HashSet::new();
             let mut upstreams: Vec<Upstream> = Vec::new();
-            for entry in self.upstream {
+            for entry in upstream {
                 let (name, url) = if let Some(eq_pos) = entry.find('=') {
                     (entry[..eq_pos].to_string(), entry[eq_pos + 1..].to_string())
                 } else {
@@ -102,19 +189,88 @@ impl Args {
             upstreams
         };
 
-        let metrics = match (self.metrics_url, self.metrics_secret) {
+        let metrics = match (metrics_url, metrics_secret) {
             (None, None) => None,
             (Some(url), Some(secret)) => Some(MetricsConfig { url, secret }),
             (Some(_), None) => return Err("--metrics-url requires --metrics-secret".into()),
             (None, Some(_)) => return Err("--metrics-secret requires --metrics-url".into()),
         };
 
+        let classifier = build_classifier_config(
+            classifier_model,
+            classifier_upstream,
+            classifier_api_key,
+            &classifier_protocol,
+            classifier_timeout_secs,
+            &upstreams,
+        )?;
+
         Ok(Config {
             upstreams,
             listen_addr,
             metrics,
+            classifier,
         })
     }
+}
+
+fn build_classifier_config(
+    model: Option<String>,
+    upstream: Option<String>,
+    api_key: Option<String>,
+    protocol: &str,
+    timeout_secs: u64,
+    upstreams: &[Upstream],
+) -> Result<Option<ClassifierConfig>, Box<dyn std::error::Error>> {
+    let Some(model) = model else {
+        if upstream.is_some() || api_key.is_some() {
+            return Err(
+                "--classifier-upstream/--classifier-api-key require --classifier-model".into(),
+            );
+        }
+        return Ok(None);
+    };
+
+    if timeout_secs == 0 {
+        return Err("--classifier-timeout-secs must be greater than 0".into());
+    }
+
+    let protocol = ClassifierProtocol::from_str(protocol)?;
+
+    let base_url = match upstream {
+        Some(value) if value.starts_with("http://") || value.starts_with("https://") => value,
+        Some(name) => upstreams
+            .iter()
+            .find(|upstream| upstream.name == name)
+            .map(|upstream| upstream.url.clone())
+            .ok_or_else(|| {
+                format!(
+                    "--classifier-upstream '{name}' is neither a configured upstream name nor an http(s) URL"
+                )
+            })?,
+        None => upstreams
+            .iter()
+            .find(|upstream| upstream.name == "default")
+            .or_else(|| {
+                if upstreams.len() == 1 {
+                    upstreams.first()
+                } else {
+                    None
+                }
+            })
+            .map(|upstream| upstream.url.clone())
+            .ok_or(
+                "--classifier-upstream is required when there is no default upstream to fall back to",
+            )?,
+    };
+
+    Ok(Some(ClassifierConfig {
+        model,
+        base_url,
+        protocol,
+        api_key,
+        timeout: Duration::from_secs(timeout_secs),
+    }))
 }
 
 #[cfg(test)]
@@ -133,6 +289,7 @@ mod tests {
             upstreams,
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics,
+            classifier: None,
         }
     }
 
@@ -147,6 +304,19 @@ mod tests {
             port: 3000,
             metrics_url: metrics_url.map(str::to_string),
             metrics_secret: metrics_secret.map(str::to_string),
+            classifier_model: None,
+            classifier_upstream: None,
+            classifier_api_key: None,
+            classifier_protocol: "openai".to_string(),
+            classifier_timeout_secs: 30,
+        }
+    }
+
+    fn classifier_args(upstream: Vec<&str>, model: &str, classifier_upstream: Option<&str>) -> Args {
+        Args {
+            classifier_model: Some(model.to_string()),
+            classifier_upstream: classifier_upstream.map(str::to_string),
+            ..test_args(upstream, None, None)
         }
     }
 
@@ -384,5 +554,105 @@ mod tests {
         assert_eq!(config.upstreams.len(), 1);
         assert_eq!(config.upstreams[0].name, "default");
         assert_eq!(config.upstreams[0].url, "https://other.example.com/api");
+    }
+
+    #[test]
+    fn test_classifier_disabled_by_default() {
+        let config = test_args(vec![], None, None)
+            .into_config()
+            .expect("should create config");
+        assert!(config.classifier.is_none());
+    }
+
+    #[test]
+    fn test_classifier_resolves_named_upstream() {
+        let args = classifier_args(
+            vec![
+                "anthropic=https://api.anthropic.com/v1",
+                "openai=https://api.openai.com/v1",
+            ],
+            "claude-haiku",
+            Some("anthropic"),
+        );
+        let config = args.into_config().expect("should create config");
+        let classifier = config.classifier.expect("classifier should be configured");
+        assert_eq!(classifier.model, "claude-haiku");
+        assert_eq!(classifier.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(classifier.protocol, ClassifierProtocol::OpenAi);
+        assert_eq!(classifier.timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_classifier_accepts_url_and_protocol() {
+        let args = Args {
+            classifier_protocol: "anthropic".to_string(),
+            classifier_api_key: Some("sk-test".to_string()),
+            classifier_timeout_secs: 5,
+            ..classifier_args(vec![], "claude-haiku", Some("http://localhost:8080/v1"))
+        };
+        let config = args.into_config().expect("should create config");
+        let classifier = config.classifier.expect("classifier should be configured");
+        assert_eq!(classifier.base_url, "http://localhost:8080/v1");
+        assert_eq!(classifier.protocol, ClassifierProtocol::Anthropic);
+        assert_eq!(classifier.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(classifier.timeout, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_classifier_defaults_to_single_upstream() {
+        let args = classifier_args(vec!["https://api.openai.com/v1"], "cheap", None);
+        let config = args.into_config().expect("should create config");
+        let classifier = config.classifier.expect("classifier should be configured");
+        assert_eq!(classifier.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn test_classifier_requires_upstream_when_ambiguous() {
+        let args = classifier_args(
+            vec![
+                "openai=https://api.openai.com/v1",
+                "anthropic=https://api.anthropic.com/v1",
+            ],
+            "cheap",
+            None,
+        );
+        assert!(args.into_config().is_err());
+    }
+
+    #[test]
+    fn test_classifier_unknown_upstream_name_is_error() {
+        let args = classifier_args(
+            vec!["openai=https://api.openai.com/v1"],
+            "cheap",
+            Some("nope"),
+        );
+        assert!(args.into_config().is_err());
+    }
+
+    #[test]
+    fn test_classifier_settings_require_model() {
+        let args = Args {
+            classifier_upstream: Some("openai".to_string()),
+            ..test_args(vec!["openai=https://api.openai.com/v1"], None, None)
+        };
+        assert!(args.into_config().is_err());
+    }
+
+    #[test]
+    fn test_classifier_rejects_unknown_protocol() {
+        let args = Args {
+            classifier_protocol: "grpc".to_string(),
+            ..classifier_args(vec!["https://api.openai.com/v1"], "cheap", None)
+        };
+        assert!(args.into_config().is_err());
+    }
+
+    #[test]
+    fn test_classifier_rejects_zero_timeout() {
+        let args = Args {
+            classifier_timeout_secs: 0,
+            ..classifier_args(vec!["https://api.openai.com/v1"], "cheap", None)
+        };
+        assert!(args.into_config().is_err());
     }
 }
