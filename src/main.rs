@@ -1,3 +1,4 @@
+mod auto_mode;
 mod config;
 mod handler;
 mod models;

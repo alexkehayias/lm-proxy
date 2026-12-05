@@ -14,6 +14,7 @@ An HTTP proxy server that sits between clients and OpenAI and Anthropic API conf
 - **Streaming Support**: Handles both streaming (SSE) and non-streaming responses correctly
 - **Header Filtering**: Automatically filters out hop-by-hop headers that shouldn't be forwarded
 - **Preserves Metadata**: Maintains HTTP methods, query parameters, and custom headers during proxying
+- **Claude Code Auto Mode**: Answers Claude Code's server-side `safeguards` checks with a configurable classifier model on a configurable upstream
 
 ## Installation
 
@@ -41,11 +42,22 @@ The proxy can be configured via command-line arguments:
 | `--port`           | `3000`                      | The port the proxy should listen on                              |
 | `--metrics-url`    | (none)                      | Optional URL to post usage metrics to                            |
 | `--metrics-secret` | (none)                      | Shared secret used to sign metrics posts. Required with `--metrics-url` |
+| `--classifier-model` | (none) | Model that answers Claude Code auto-mode safety checks. Enables auto mode support. |
+| `--classifier-upstream` | default upstream | Name of a configured `--upstream` or a base URL (e.g. `https://api.openai.com/v1`) for the classifier call |
+| `--classifier-api-key` | (none) | API key for the classifier upstream. When omitted the incoming request's `Authorization`/`x-api-key` headers are reused |
+| `--classifier-protocol` | `openai` | Classifier wire protocol: `openai` (`POST {base}/chat/completions`) or `anthropic` (`POST {base}/messages`) |
+| `--classifier-timeout-secs` | `30` | Maximum seconds to wait for the classifier before marking tool calls unavailable |
 
 When running the Docker image, `METRICS_URL` and `METRICS_SECRET` are read from
 the environment (or passed as build args, like `UPSTREAM`). Setting
 `METRICS_URL` without `METRICS_SECRET` is a startup error. Prefer supplying the
 secret at runtime so it isn't baked into the image.
+
+The auto-mode classifier is configured the same way through `CLASSIFIER_MODEL`,
+`CLASSIFIER_UPSTREAM`, `CLASSIFIER_API_KEY`, `CLASSIFIER_PROTOCOL` and
+`CLASSIFIER_TIMEOUT_SECS`. `CLASSIFIER_API_KEY` is a secret: prefer passing it
+at runtime (`docker run -e CLASSIFIER_API_KEY=...`) rather than baking it into
+the image.
 
 ### Multi-Upstream Routing
 
@@ -66,6 +78,69 @@ POST /anthropic/v1/messages       →  https://api.anthropic.com/v1/messages
 ```
 
 If no upstream name prefix matches, the proxy falls back to an upstream named `"default"`, or the single configured upstream if there is exactly one.
+
+## Claude Code Auto Mode
+
+Claude Code's auto mode uses a server-side safety classifier. From v2.1.278
+onwards a session in auto mode sends a `safeguards` array on every
+`POST /v1/messages` and expects a `safeguard_results` array back with a verdict
+for each `tool_use` block in the response. Anthropic's own API (and Claude on
+Bedrock InvokeModel, Vertex AI and Bedrock Mantle) answers that check itself.
+
+When the proxy routes `/v1/messages` to a model that cannot answer the check,
+configure a classifier and the proxy will ask it for the verdicts:
+
+```bash
+cargo run -- \
+  --upstream anthropic=https://api.anthropic.com/v1 \
+  --upstream openai=https://api.openai.com/v1 \
+  --classifier-model gpt-5-mini \
+  --classifier-upstream openai \
+  --classifier-api-key "$OPENAI_API_KEY"
+```
+
+With that configuration:
+
+1. A request carrying `safeguards` is detected and the field is removed before
+   forwarding, so a backend that does not understand it will not reject the
+   request.
+2. Once the upstream response arrives, every `tool_use` block is sent to the
+   classifier together with the agent's environment (`classifier_context`) and
+   the conversation so far.
+3. The classifier's verdicts are stamped into the response as
+   `safeguard_results`, either on the JSON response (non-streaming) or inside
+   the `delta` of the final `message_delta` event (streaming). Claude Code then
+   blocks flagged calls and runs the rest without its own paid classifier
+   requests.
+
+A response that already contains `safeguard_results` is left untouched, so
+routing to a provider that answers the check natively still works.
+
+### Classifier configuration
+
+- **`--classifier-upstream`** is either the name of one of the `--upstream`
+  entries or a base URL. The base URL should include the version segment
+  (`https://api.openai.com/v1`), matching the `--upstream` convention; the
+  protocol endpoint is appended to it. When omitted, the `"default"` upstream
+  (or the only upstream) is used.
+- **`--classifier-protocol openai`** (the default) posts to
+  `{base}/chat/completions` and reads `choices[0].message.content`.
+- **`--classifier-protocol anthropic`** posts to `{base}/messages` and reads
+  the text blocks of `content`.
+- **`--classifier-api-key`** is optional. Without it, the incoming request's
+  `Authorization`, `x-api-key` and `anthropic-version` headers are reused for
+  the classifier call, which is convenient when both calls go to the same
+  gateway.
+- **`--classifier-timeout-secs`** defaults to 30. If the classifier does not
+  answer in time, every tool call is marked `unavailable` with reason
+  `timeout`; other failures use `error`, `refused`, `input_too_long` or
+  `truncated`. An `unavailable` verdict still counts as a server review, so
+  auto mode stays enabled.
+
+The classifier sees the conversation and tool results (clipped to keep the
+call small), so point it at a deployment you trust with the same data as the
+coding model. Pick a fast, cheap model that reliably returns JSON — the
+classifier runs on every turn that ends in a tool call.
 
 ## Running behind Nginx
 
