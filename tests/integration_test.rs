@@ -51,6 +51,7 @@ fn create_test_config(upstream_url: String) -> Config {
         }],
         listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)), // Port 0 for auto-assign
         metrics: None,
+        classifier: None,
     }
 }
 
