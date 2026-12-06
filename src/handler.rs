@@ -1,9 +1,14 @@
-use crate::{config::{Config, MetricsConfig, Upstream}, models, signing};
+use crate::{
+    auto_mode,
+    config::{ClassifierConfig, Config, MetricsConfig, Upstream},
+    models, signing,
+};
 use axum::{
     body::Body,
     response::Response,
     http::{self, HeaderName},
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
 
 /// Payload for posting metrics to external endpoint.
@@ -51,7 +56,7 @@ impl ProxyService {
         method: http::Method,
         uri: http::Uri,
         headers: http::HeaderMap<http::HeaderValue>,
-        body_bytes: Vec<u8>,
+        mut body_bytes: Vec<u8>,
     ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
         let path = uri.path().to_string();
         let query = uri.query().map(|q| format!("?{}", q)).unwrap_or_default();
@@ -63,17 +68,27 @@ impl ProxyService {
 
         let tracking_usage = models::is_usage_tracked_path(&path);
 
+        // Claude Code server-side auto mode: a request carrying `safeguards`
+        // asks for a verdict on every tool call in the response. When a
+        // classifier is configured the proxy answers the check itself, so the
+        // upstream never sees the field (non-Anthropic backends reject it) and
+        // the verdicts are stamped onto the response below.
+        let auto_mode_request = if method == http::Method::POST && path.contains("/v1/messages") {
+            auto_mode::parse_request(&body_bytes)
+        } else {
+            None
+        };
+        let classifier_active = auto_mode_request.is_some() && self.config.classifier.is_some();
+        if classifier_active {
+            body_bytes = auto_mode::strip_safeguards(&body_bytes);
+        }
+        let classifier_auth = auto_mode::ClassifierAuth::from_headers(&headers);
+
         let filtered_headers = filter_hop_by_hop_headers(headers);
         let upstream_response = self.send_upstream_request(method, &upstream_url, filtered_headers, body_bytes).await?;
 
         let status = upstream_response.status();
         let mut builder = http::Response::builder().status(status);
-
-        for (name, value) in upstream_response.headers() {
-            if !is_hop_by_hop_header(name) {
-                builder = builder.header(name, value);
-            }
-        }
 
         let content_type = upstream_response
             .headers()
@@ -81,10 +96,43 @@ impl ProxyService {
             .and_then(|v| v.to_str().ok());
         let is_streaming = content_type.is_some_and(|ct| ct.contains("text/event-stream"));
 
+        for (name, value) in upstream_response.headers() {
+            if is_hop_by_hop_header(name) {
+                continue;
+            }
+            // Auto mode rewrites the body to add `safeguard_results`; a
+            // forwarded Content-Length would then be stale. Hyper recomputes
+            // it from the buffered body (or uses chunked for a stream).
+            if classifier_active && name == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+
+        let auto_mode_request = if classifier_active {
+            auto_mode_request
+        } else {
+            None
+        };
+
         if is_streaming {
-            self.handle_streaming_response(upstream_response, builder, tracking_usage)
+            match auto_mode_request {
+                Some(request) => self.handle_auto_mode_streaming_response(
+                    upstream_response,
+                    builder,
+                    request,
+                    classifier_auth,
+                ),
+                None => self.handle_streaming_response(upstream_response, builder, tracking_usage),
+            }
         } else if tracking_usage {
-            self.handle_non_streaming_tracked_response(upstream_response, builder).await
+            self.handle_non_streaming_tracked_response(
+                upstream_response,
+                builder,
+                auto_mode_request,
+                classifier_auth,
+            )
+            .await
         } else {
             self.handle_passthrough_response(upstream_response, builder)
         }
@@ -131,9 +179,14 @@ impl ProxyService {
     ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
         let mut request = self.client.request(method, url);
 
-        // Apply headers but skip the Host header so reqwest sets it correctly from the URL
+        // Apply headers but skip Host (reqwest derives it from the URL) and
+        // Content-Length (the body may have been rewritten to strip
+        // `safeguards`; reqwest computes the correct length from the buffer).
         for (name, value) in headers {
-            if let Some(name) = name && name != http::header::HOST {
+            if let Some(name) = name
+                && name != http::header::HOST
+                && name != http::header::CONTENT_LENGTH
+            {
                 request = request.header(name, value);
             }
         }
@@ -149,7 +202,10 @@ impl ProxyService {
         &self,
         upstream_response: reqwest::Response,
         builder: http::response::Builder,
+        auto_mode_request: Option<auto_mode::AutoModeRequest>,
+        classifier_auth: auto_mode::ClassifierAuth,
     ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+        let status = upstream_response.status();
         let body_bytes = upstream_response.bytes().await?;
 
         if let Some(usage) = models::try_parse_usage_from_body(&body_bytes) {
@@ -159,7 +215,132 @@ impl ProxyService {
             }
         }
 
+        let body_bytes = match auto_mode_request {
+            Some(request) if status.is_success() => {
+                self.classify_non_streaming_response(body_bytes, &request, &classifier_auth)
+                    .await
+            }
+            _ => body_bytes,
+        };
+
         Ok(builder.body(Body::from(body_bytes)).unwrap())
+    }
+
+    /// Stamp `safeguard_results` onto a non-streaming Messages response.
+    ///
+    /// A response that already carries verdicts (e.g. Anthropic answered the
+    /// check natively) is returned untouched.
+    async fn classify_non_streaming_response(
+        &self,
+        body: Bytes,
+        request: &auto_mode::AutoModeRequest,
+        auth: &auto_mode::ClassifierAuth,
+    ) -> Bytes {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return body;
+        };
+        if value
+            .get("safeguard_results")
+            .is_some_and(|results| !results.is_null())
+        {
+            return body;
+        }
+
+        let tool_uses = auto_mode::pending_tool_uses_from_response(&value);
+        let results = self.evaluate_safeguards(&tool_uses, request, auth).await;
+
+        let Some(object) = value.as_object_mut() else {
+            return body;
+        };
+        object.insert(
+            "safeguard_results".to_string(),
+            serde_json::to_value(results).unwrap_or(serde_json::Value::Null),
+        );
+        serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
+    }
+
+    async fn evaluate_safeguards(
+        &self,
+        tool_uses: &[auto_mode::PendingToolUse],
+        request: &auto_mode::AutoModeRequest,
+        auth: &auto_mode::ClassifierAuth,
+    ) -> Vec<auto_mode::SafeguardResult> {
+        let Some(config) = &self.config.classifier else {
+            return vec![auto_mode::unsupported_result()];
+        };
+
+        if tool_uses.is_empty() {
+            return vec![auto_mode::available_result(
+                tool_uses,
+                &std::collections::HashMap::new(),
+            )];
+        }
+
+        match auto_mode::classify(&self.client, config, tool_uses, request, auth).await {
+            Ok(verdicts) => vec![auto_mode::available_result(tool_uses, &verdicts)],
+            Err(reason) => {
+                tracing::warn!(
+                    "[SAFEGUARDS] classifier {} failed: {:?}",
+                    config.model,
+                    reason
+                );
+                vec![auto_mode::unavailable_result(tool_uses, reason)]
+            }
+        }
+    }
+
+    /// Forward a streaming Messages response, holding the final
+    /// `message_delta` until the classifier has produced verdicts and then
+    /// stamping them into its `delta` (the same place the Anthropic API does).
+    fn handle_auto_mode_streaming_response(
+        &self,
+        upstream_response: reqwest::Response,
+        builder: http::response::Builder,
+        request: auto_mode::AutoModeRequest,
+        auth: auto_mode::ClassifierAuth,
+    ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+        let state = AutoModeStreamState {
+            inner: upstream_response.bytes_stream().boxed(),
+            buffer: Vec::new(),
+            request,
+            auth,
+            classifier: self.config.classifier.clone(),
+            client: self.client.clone(),
+            metrics: self.config.metrics.clone(),
+            tool_uses: auto_mode::StreamedToolUses::default(),
+        };
+
+        let stream = futures_util::stream::unfold(state, |mut state| async move {
+            loop {
+                if let Some(event) = state.take_event() {
+                    let out = state.process_event(event).await;
+                    return Some((Ok::<_, reqwest::Error>(out), state));
+                }
+
+                match state.inner.next().await {
+                    Some(Ok(chunk)) => {
+                        // Normalize CRLF so event boundaries are always `\n\n`.
+                        if chunk.contains(&b'\r') {
+                            state
+                                .buffer
+                                .extend(chunk.iter().copied().filter(|&b| b != b'\r'));
+                        } else {
+                            state.buffer.extend_from_slice(&chunk);
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error), state)),
+                    None => {
+                        if state.buffer.is_empty() {
+                            return None;
+                        }
+                        let remaining = std::mem::take(&mut state.buffer);
+                        return Some((Ok(Bytes::from(remaining)), state));
+                    }
+                }
+            }
+        });
+
+        Ok(builder.body(Body::from_stream(stream)).unwrap())
     }
 
     fn handle_streaming_response(
@@ -209,6 +390,139 @@ impl ProxyService {
     fn post_metrics_if_configured(&self, usage: models::Usage) {
         post_metrics_async(self.client.clone(), self.config.metrics.clone(), usage);
     }
+}
+
+/// State for the auto-mode streaming transformer.
+///
+/// Bytes are reassembled into complete SSE events so the final `message_delta`
+/// can be held, classified, and rewritten. All other events are forwarded
+/// unchanged (with their trailing `\n\n`).
+struct AutoModeStreamState {
+    inner: futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    buffer: Vec<u8>,
+    request: auto_mode::AutoModeRequest,
+    auth: auto_mode::ClassifierAuth,
+    classifier: Option<ClassifierConfig>,
+    client: reqwest::Client,
+    metrics: Option<MetricsConfig>,
+    tool_uses: auto_mode::StreamedToolUses,
+}
+
+impl AutoModeStreamState {
+    /// Pop the next complete SSE event (delimiter included) off the buffer.
+    fn take_event(&mut self) -> Option<Vec<u8>> {
+        let position = self.buffer.windows(2).position(|window| window == b"\n\n")?;
+        Some(self.buffer.drain(..position + 2).collect())
+    }
+
+    async fn process_event(&mut self, event_bytes: Vec<u8>) -> Bytes {
+        let Ok(event) = std::str::from_utf8(&event_bytes) else {
+            return Bytes::from(event_bytes);
+        };
+        let event = event.trim();
+        if event.is_empty() {
+            return Bytes::from(event_bytes);
+        }
+
+        // Usage tracking is unchanged: every event that carries usage is
+        // parsed and posted independently.
+        if let Some(usage) = models::try_parse_usage_from_chunk(event) {
+            tracing::info!("[USAGE] {}", usage.log_format());
+            if usage.total() > 0 {
+                post_metrics_async(self.client.clone(), self.metrics.clone(), usage);
+            }
+        }
+
+        let Some(data) = sse_data(event) else {
+            return Bytes::from(event_bytes);
+        };
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) else {
+            return Bytes::from(event_bytes);
+        };
+
+        self.tool_uses.observe(&value);
+
+        let stop_reason = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|event_type| *event_type == "message_delta")
+            .and_then(|_| value.get("delta"))
+            .and_then(|delta| delta.get("stop_reason"))
+            .and_then(serde_json::Value::as_str);
+        let Some(stop_reason) = stop_reason else {
+            return Bytes::from(event_bytes);
+        };
+        // The upstream answered the check itself (e.g. first-party Anthropic).
+        if value
+            .get("delta")
+            .and_then(|delta| delta.get("safeguard_results"))
+            .is_some_and(|results| !results.is_null())
+        {
+            return Bytes::from(event_bytes);
+        }
+
+        let tool_uses = self.tool_uses.pending(stop_reason == "max_tokens");
+
+        let results = if tool_uses.is_empty() {
+            vec![auto_mode::available_result(
+                &tool_uses,
+                &std::collections::HashMap::new(),
+            )]
+        } else {
+            match &self.classifier {
+                Some(config) => match auto_mode::classify(
+                    &self.client,
+                    config,
+                    &tool_uses,
+                    &self.request,
+                    &self.auth,
+                )
+                .await
+                {
+                    Ok(verdicts) => vec![auto_mode::available_result(&tool_uses, &verdicts)],
+                    Err(reason) => {
+                        tracing::warn!(
+                            "[SAFEGUARDS] classifier {} failed: {:?}",
+                            config.model,
+                            reason
+                        );
+                        vec![auto_mode::unavailable_result(&tool_uses, reason)]
+                    }
+                },
+                None => vec![auto_mode::unsupported_result()],
+            }
+        };
+
+        if let Some(delta) = value
+            .get_mut("delta")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            delta.insert(
+                "safeguard_results".to_string(),
+                serde_json::to_value(results).unwrap_or(serde_json::Value::Null),
+            );
+        }
+
+        let name = sse_event_name(event).unwrap_or("message_delta");
+        let rewritten = format!("event: {name}\ndata: {value}\n\n");
+        Bytes::from(rewritten.into_bytes())
+    }
+}
+
+/// Extract the `data:` payload from a complete SSE event.
+fn sse_data(event: &str) -> Option<&str> {
+    if let Some(position) = event.find("\ndata: ") {
+        Some(event[position + 7..].trim())
+    } else {
+        event.strip_prefix("data: ").map(str::trim)
+    }
+}
+
+/// Extract the `event:` name from a complete SSE event.
+fn sse_event_name(event: &str) -> Option<&str> {
+    event
+        .lines()
+        .find_map(|line| line.strip_prefix("event: ").map(str::trim))
 }
 
 /// Filter out hop-by-hop headers that should not be forwarded
@@ -355,6 +669,7 @@ mod tests {
             upstreams: vec![test_upstream("default", &upstream_url)],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         }
     }
 
@@ -559,6 +874,7 @@ mod tests {
                 url: "http://localhost:8080/metrics".to_string(),
                 secret: "test-secret".to_string(),
             }),
+            classifier: None,
         };
 
         let proxy = ProxyService::new(client, config.clone());
@@ -677,6 +993,7 @@ mod tests {
             ],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -697,6 +1014,7 @@ mod tests {
             ],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -717,6 +1035,7 @@ mod tests {
             ],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -735,6 +1054,7 @@ mod tests {
             upstreams: vec![test_upstream("ollama", "http://localhost:11434")],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -752,6 +1072,7 @@ mod tests {
             upstreams: vec![test_upstream("default", "https://api.openai.com/v1")],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -772,6 +1093,7 @@ mod tests {
             ],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
@@ -790,6 +1112,7 @@ mod tests {
             upstreams: vec![test_upstream("myapi", "http://localhost:8080")],
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
             metrics: None,
+            classifier: None,
         };
         let client = reqwest::Client::new();
         let proxy = ProxyService::new(client, config);
