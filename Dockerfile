@@ -1,12 +1,21 @@
 # Build stage
 FROM rust:bookworm AS builder
 
+# aws-lc-sys (the rustls post-quantum crypto provider) is built from C sources
+# and needs cmake. The official rust image is based on buildpack-deps, which
+# does not include it.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends cmake && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /
 
 ## Cache rust dependencies
 ## https://stackoverflow.com/questions/58473606/cache-rust-dependencies-with-docker-build
 RUN mkdir ./src && echo 'fn main() { println!("Dummy!"); }' > ./src/main.rs
-COPY ./Cargo.toml .
+# Copy the lockfile too so the image builds from the audited dependency set
+# (including the rustls/aws-lc-rs versions) rather than resolving fresh.
+COPY ./Cargo.toml ./Cargo.lock ./
 RUN cargo build --release
 
 ## Actually build the app
@@ -18,8 +27,11 @@ RUN cargo build --release
 # Run stage
 FROM debian:bookworm-slim AS runner
 
+# TLS is handled in-process by rustls + aws-lc-rs (statically linked), so no
+# libssl is needed at runtime. ca-certificates provides the system trust store
+# that rustls-platform-verifier reads.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libssl3 ca-certificates && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 ARG HOST=0.0.0.0
