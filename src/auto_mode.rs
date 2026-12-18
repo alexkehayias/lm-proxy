@@ -196,11 +196,13 @@ impl PendingToolUse {
         }
     }
 
-    fn as_classifier_input(&self) -> Option<Value> {
+    fn as_classifier_input(&self, input_char_limit: usize) -> Option<Value> {
         match self {
-            Self::Complete { id, name, input } => {
-                Some(json!({ "id": id, "name": name, "input": input }))
-            }
+            Self::Complete { id, name, input } => Some(json!({
+                "id": id,
+                "name": name,
+                "input": clipped_input(Some(input), input_char_limit),
+            })),
             Self::Truncated { .. } => None,
         }
     }
@@ -425,15 +427,16 @@ pub fn build_classifier_messages(
     classifier_context: &Value,
     messages: &[Value],
 ) -> (String, String) {
+    let limits = limits_with_entry_cap(TranscriptLimits::default());
     let under_review: Vec<Value> = tool_uses
         .iter()
-        .filter_map(PendingToolUse::as_classifier_input)
+        .filter_map(|tool_use| tool_use.as_classifier_input(limits.line_char_limit))
         .collect();
     let under_review = serde_json::to_string(&under_review).unwrap_or_else(|_| "[]".to_string());
     let user_content = format!(
         "Agent environment:\n{}\n\nConversation so far, one JSON line per turn:\n{}\n\nTool calls to classify:\n{}",
         render_classifier_context(classifier_context),
-        render_transcript(messages, &TranscriptLimits::default()),
+        render_transcript(messages, &limits),
         under_review,
     );
     (classifier_system_prompt(None), user_content)
@@ -779,6 +782,36 @@ impl ClassifierAuth {
     }
 }
 
+/// True when two URLs share a scheme, host, and effective port. Used to decide
+/// whether incoming client credentials may be reused for the classifier call.
+pub fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Whether an upstream is a known native provider that understands Claude
+/// Code's `safeguards` field and answers the check itself.
+pub fn upstream_supports_safeguards(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "api.anthropic.com"
+        || host.ends_with(".anthropic.com")
+        || host == "bedrock-runtime.amazonaws.com"
+        || (host.starts_with("bedrock-runtime.") && host.ends_with(".amazonaws.com"))
+        || host.contains("bedrock-mantle")
+        || host == "aiplatform.googleapis.com"
+        || host.ends_with("-aiplatform.googleapis.com")
+}
+
 /// Ask the configured classifier deployment for a verdict on every complete
 /// tool call. Failures are returned as an [`UnavailableReason`] so the caller
 /// can stamp `unavailable` verdicts instead of failing the agent's turn.
@@ -841,7 +874,7 @@ fn build_classifier_body(config: &ClassifierConfig, system: &str, user: &str) ->
     match config.protocol {
         ClassifierProtocol::OpenAi => json!({
             "model": &config.model,
-            "max_tokens": CLASSIFIER_MAX_TOKENS,
+            "max_completion_tokens": CLASSIFIER_MAX_TOKENS,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user },
@@ -880,20 +913,27 @@ fn apply_auth(
     if let Some(value) = &auth.x_api_key {
         builder = builder.header("x-api-key", value);
     }
-    match (&auth.anthropic_version, config.protocol) {
-        (Some(value), _) => builder.header("anthropic-version", value),
-        (None, ClassifierProtocol::Anthropic) => builder.header("anthropic-version", "2023-06-01"),
-        _ => builder,
+    if config.protocol == ClassifierProtocol::Anthropic {
+        let version = auth
+            .anthropic_version
+            .as_deref()
+            .unwrap_or("2023-06-01");
+        builder = builder.header("anthropic-version", version);
     }
+    builder
 }
 
 fn classify_http_error(text: &str) -> UnavailableReason {
     let lower = text.to_ascii_lowercase();
-    let too_long = lower.contains("context")
-        && (lower.contains("long")
-            || lower.contains("length")
-            || lower.contains("window")
-            || lower.contains("maximum"));
+    let too_long = lower.contains("too long")
+        || lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("maximum context")
+        || (lower.contains("context")
+            && (lower.contains("long")
+                || lower.contains("length")
+                || lower.contains("window")
+                || lower.contains("maximum")));
     if too_long {
         return UnavailableReason::InputTooLong;
     }
@@ -1322,6 +1362,8 @@ mod tests {
         };
         let body = build_classifier_body(&config, "sys", "usr");
         assert_eq!(body["model"], "cheap");
+        assert_eq!(body["max_completion_tokens"], CLASSIFIER_MAX_TOKENS);
+        assert!(body.get("max_tokens").is_none());
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["content"], "usr");
 
@@ -1331,7 +1373,97 @@ mod tests {
         };
         let body = build_classifier_body(&config, "sys", "usr");
         assert_eq!(body["system"], "sys");
+        assert_eq!(body["max_tokens"], CLASSIFIER_MAX_TOKENS);
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn test_build_classifier_messages_clips_tool_inputs() {
+        let long_input = "x".repeat(10_000);
+        let tool_uses = vec![complete("t1", "Write", json!({"content": long_input}))];
+        let messages = vec![json!({"role": "user", "content": "write it"})];
+        let (_, user) = build_classifier_messages(&tool_uses, &json!({}), &messages);
+        assert!(user.contains(TRUNCATION_MARKER));
+        assert!(user.chars().count() < 5_000);
+    }
+
+    #[test]
+    fn test_classify_http_error_reasons() {
+        assert_eq!(
+            classify_http_error("prompt is too long: 209716 tokens > 200000 maximum"),
+            UnavailableReason::InputTooLong
+        );
+        assert_eq!(
+            classify_http_error("This model's maximum context length is 128000 tokens"),
+            UnavailableReason::InputTooLong
+        );
+        assert_eq!(
+            classify_http_error("request refused by policy"),
+            UnavailableReason::Refused
+        );
+        assert_eq!(classify_http_error("internal error"), UnavailableReason::Error);
+    }
+
+    #[test]
+    fn test_same_origin() {
+        assert!(same_origin(
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1"
+        ));
+        assert!(same_origin(
+            "http://localhost:1234/v1",
+            "http://localhost:1234/other"
+        ));
+        assert!(!same_origin(
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1"
+        ));
+        assert!(!same_origin(
+            "http://localhost:1234/v1",
+            "https://localhost:1234/v1"
+        ));
+        assert!(!same_origin("not a url", "http://localhost:1234/v1"));
+    }
+
+    #[test]
+    fn test_upstream_supports_safeguards() {
+        assert!(upstream_supports_safeguards("https://api.anthropic.com/v1"));
+        assert!(upstream_supports_safeguards(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke"
+        ));
+        assert!(upstream_supports_safeguards(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p"
+        ));
+        assert!(!upstream_supports_safeguards("https://api.openai.com/v1"));
+        assert!(!upstream_supports_safeguards("not a url"));
+    }
+
+    #[test]
+    fn test_apply_auth_does_not_send_anthropic_version_to_openai() {
+        let config = ClassifierConfig {
+            model: "cheap".to_string(),
+            base_url: "http://localhost:1234/v1".to_string(),
+            protocol: ClassifierProtocol::OpenAi,
+            api_key: None,
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let auth = ClassifierAuth {
+            authorization: Some("Bearer caller-key".to_string()),
+            x_api_key: None,
+            anthropic_version: Some("2023-06-01".to_string()),
+        };
+        let request = apply_auth(
+            reqwest::Client::new().post("http://localhost:1234/v1/chat/completions"),
+            &config,
+            &auth,
+        )
+        .build()
+        .expect("request should build");
+        assert_eq!(
+            request.headers().get("authorization").unwrap(),
+            "Bearer caller-key"
+        );
+        assert!(request.headers().get("anthropic-version").is_none());
     }
 
     #[test]

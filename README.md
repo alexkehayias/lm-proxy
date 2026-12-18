@@ -101,9 +101,10 @@ cargo run -- \
 
 With that configuration:
 
-1. A request carrying `safeguards` is detected and the field is removed before
-   forwarding, so a backend that does not understand it will not reject the
-   request.
+1. A request carrying `safeguards` is detected. For backends that do not
+   understand the field, it is removed before forwarding so they will not
+   reject the request. Known native providers (Anthropic, Bedrock, Vertex) keep
+   the field and answer the check themselves.
 2. Once the upstream response arrives, every `tool_use` block is sent to the
    classifier together with the agent's environment (`classifier_context`) and
    the conversation so far.
@@ -129,18 +130,20 @@ routing to a provider that answers the check natively still works.
   the text blocks of `content`.
 - **`--classifier-api-key`** is optional. Without it, the incoming request's
   `Authorization`, `x-api-key` and `anthropic-version` headers are reused for
-  the classifier call, which is convenient when both calls go to the same
-  gateway.
+  the classifier call only when the classifier upstream has the same origin
+  (scheme, host, and port) as the request's upstream; otherwise the classifier
+  call is sent without client credentials. Set `--classifier-api-key` when the
+  classifier lives on a different host.
 - **`--classifier-timeout-secs`** defaults to 30. If the classifier does not
   answer in time, every tool call is marked `unavailable` with reason
   `timeout`; other failures use `error`, `refused`, `input_too_long` or
   `truncated`. An `unavailable` verdict still counts as a server review, so
   auto mode stays enabled.
 
-The classifier sees the conversation and tool results (clipped to keep the
-call small), so point it at a deployment you trust with the same data as the
-coding model. Pick a fast, cheap model that reliably returns JSON — the
-classifier runs on every turn that ends in a tool call.
+The classifier sees the conversation, tool results, and tool-call inputs
+(clipped to keep the call small), so point it at a deployment you trust with
+the same data as the coding model. Pick a fast, cheap model that reliably
+returns JSON — the classifier runs on every turn that ends in a tool call.
 
 ## Running behind Nginx
 

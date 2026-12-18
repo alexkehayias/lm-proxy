@@ -70,19 +70,29 @@ impl ProxyService {
 
         // Claude Code server-side auto mode: a request carrying `safeguards`
         // asks for a verdict on every tool call in the response. When a
-        // classifier is configured the proxy answers the check itself, so the
-        // upstream never sees the field (non-Anthropic backends reject it) and
-        // the verdicts are stamped onto the response below.
+        // classifier is configured the proxy answers the check itself, so for
+        // backends that do not understand the field it is stripped before
+        // forwarding and the verdicts are stamped onto the response below.
+        // Native providers (Anthropic, Bedrock, Vertex) answer the check
+        // themselves, so they keep the field.
         let auto_mode_request = if method == http::Method::POST && path.contains("/v1/messages") {
             auto_mode::parse_request(&body_bytes)
         } else {
             None
         };
         let classifier_active = auto_mode_request.is_some() && self.config.classifier.is_some();
-        if classifier_active {
+        if classifier_active && !auto_mode::upstream_supports_safeguards(&upstream.url) {
             body_bytes = auto_mode::strip_safeguards(&body_bytes);
         }
-        let classifier_auth = auto_mode::ClassifierAuth::from_headers(&headers);
+        let classifier_auth = match &self.config.classifier {
+            Some(classifier)
+                if classifier_active
+                    && auto_mode::same_origin(&classifier.base_url, &upstream.url) =>
+            {
+                auto_mode::ClassifierAuth::from_headers(&headers)
+            }
+            _ => auto_mode::ClassifierAuth::default(),
+        };
 
         let filtered_headers = filter_hop_by_hop_headers(headers);
         let upstream_response = self.send_upstream_request(method, &upstream_url, filtered_headers, body_bytes).await?;
@@ -334,7 +344,8 @@ impl ProxyService {
                             return None;
                         }
                         let remaining = std::mem::take(&mut state.buffer);
-                        return Some((Ok(Bytes::from(remaining)), state));
+                        let out = state.process_event(remaining).await;
+                        return Some((Ok(out), state));
                     }
                 }
             }
@@ -511,18 +522,16 @@ impl AutoModeStreamState {
 
 /// Extract the `data:` payload from a complete SSE event.
 fn sse_data(event: &str) -> Option<&str> {
-    if let Some(position) = event.find("\ndata: ") {
-        Some(event[position + 7..].trim())
-    } else {
-        event.strip_prefix("data: ").map(str::trim)
-    }
+    event
+        .lines()
+        .find_map(|line| line.strip_prefix("data:").map(str::trim))
 }
 
 /// Extract the `event:` name from a complete SSE event.
 fn sse_event_name(event: &str) -> Option<&str> {
     event
         .lines()
-        .find_map(|line| line.strip_prefix("event: ").map(str::trim))
+        .find_map(|line| line.strip_prefix("event:").map(str::trim))
 }
 
 /// Filter out hop-by-hop headers that should not be forwarded
@@ -1279,5 +1288,17 @@ mod tests {
         // Default trait impl should match new()
         let buf = SseEventBuffer::default();
         assert!(buf.pending.is_empty());
+    }
+
+    #[test]
+    fn test_sse_data_and_event_name_allow_missing_space() {
+        assert_eq!(
+            sse_data("event: message_delta\ndata:{\"type\":\"message_delta\"}"),
+            Some("{\"type\":\"message_delta\"}")
+        );
+        assert_eq!(
+            sse_event_name("event:message_delta\ndata:{\"type\":\"message_delta\"}"),
+            Some("message_delta")
+        );
     }
 }
