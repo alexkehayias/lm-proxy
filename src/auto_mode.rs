@@ -833,11 +833,7 @@ pub async fn classify(
     let (system, user) =
         build_classifier_messages(tool_uses, &request.classifier_context, &request.messages);
     let body = build_classifier_body(config, &system, &user);
-    let url = format!(
-        "{}{}",
-        config.base_url.trim_end_matches('/'),
-        config.protocol.endpoint()
-    );
+    let url = classifier_url(config);
 
     let builder = client
         .post(&url)
@@ -868,6 +864,32 @@ pub async fn classify(
     let value: Value = serde_json::from_str(&text).map_err(|_| UnavailableReason::Error)?;
     let content = extract_response_text(config.protocol, &value).ok_or(UnavailableReason::Error)?;
     parse_classifier_text(&content).ok_or(UnavailableReason::Error)
+}
+
+/// Build the URL for the classifier call.
+///
+/// A named upstream's URL is the base the proxy forwards request paths to (for
+/// example `http://host:1234`), while a direct classifier URL may already end
+/// with the `/v1` version segment (for example `https://api.openai.com/v1`).
+/// Normalize so the version segment appears exactly once.
+pub fn classifier_url(config: &ClassifierConfig) -> String {
+    let base = config.base_url.trim_end_matches('/');
+    let has_version = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|url| {
+            url.path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_string))
+        })
+        .is_some_and(|segment| {
+            let mut chars = segment.chars();
+            chars.next() == Some('v')
+                && chars.next().is_some_and(|c| c.is_ascii_digit())
+        });
+    if has_version {
+        format!("{base}{}", config.protocol.endpoint())
+    } else {
+        format!("{base}/v1{}", config.protocol.endpoint())
+    }
 }
 
 fn build_classifier_body(config: &ClassifierConfig, system: &str, user: &str) -> Value {
@@ -1375,6 +1397,52 @@ mod tests {
         assert_eq!(body["system"], "sys");
         assert_eq!(body["max_tokens"], CLASSIFIER_MAX_TOKENS);
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn test_classifier_url_adds_version_segment_when_missing() {
+        let base = ClassifierConfig {
+            model: "cheap".to_string(),
+            base_url: "http://host:1234".to_string(),
+            protocol: ClassifierProtocol::Anthropic,
+            api_key: None,
+            timeout: std::time::Duration::from_secs(30),
+        };
+        assert_eq!(
+            classifier_url(&base),
+            "http://host:1234/v1/messages"
+        );
+        assert_eq!(
+            classifier_url(&ClassifierConfig {
+                protocol: ClassifierProtocol::OpenAi,
+                base_url: "http://host:1234/".to_string(),
+                ..base.clone()
+            }),
+            "http://host:1234/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn test_classifier_url_does_not_duplicate_version_segment() {
+        let base = ClassifierConfig {
+            model: "cheap".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            protocol: ClassifierProtocol::OpenAi,
+            api_key: None,
+            timeout: std::time::Duration::from_secs(30),
+        };
+        assert_eq!(
+            classifier_url(&base),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            classifier_url(&ClassifierConfig {
+                base_url: "https://api.anthropic.com/v1/".to_string(),
+                protocol: ClassifierProtocol::Anthropic,
+                ..base
+            }),
+            "https://api.anthropic.com/v1/messages"
+        );
     }
 
     #[test]

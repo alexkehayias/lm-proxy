@@ -110,7 +110,7 @@ async fn test_non_streaming_not_flagged() {
         .await;
 
     let classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .match_header("authorization", "Bearer classifier-key")
         .match_body(mockito::Matcher::Regex(
             r#""model":"classifier-model""#.to_string(),
@@ -154,7 +154,7 @@ async fn test_non_streaming_flagged_with_explanation() {
         .await;
 
     let _classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(openai_classifier_reply(
@@ -189,7 +189,7 @@ async fn test_classifier_failure_marks_tool_calls_unavailable() {
         .await;
 
     let _classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .with_status(500)
         .with_body(r#"{"error": "boom"}"#)
         .create_async()
@@ -221,7 +221,7 @@ async fn test_no_safeguards_does_not_call_classifier() {
         .await;
 
     let classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .expect(0)
         .with_status(200)
         .create_async()
@@ -264,7 +264,7 @@ async fn test_backend_verdicts_are_preserved() {
         .await;
 
     let classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .expect(0)
         .with_status(200)
         .create_async()
@@ -307,7 +307,7 @@ async fn test_no_tool_calls_returns_empty_available_set() {
         .await;
 
     let classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .expect(0)
         .with_status(200)
         .create_async()
@@ -354,7 +354,7 @@ async fn test_streaming_verdicts_land_in_final_message_delta() {
         .await;
 
     let _classifier_mock = classifier
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(openai_classifier_reply(
@@ -409,7 +409,7 @@ async fn test_anthropic_protocol_classifier() {
         .await;
 
     let classifier_mock = classifier
-        .mock("POST", "/messages")
+        .mock("POST", "/v1/messages")
         .match_header("x-api-key", "classifier-key")
         .with_status(200)
         .with_header("content-type", "application/json")

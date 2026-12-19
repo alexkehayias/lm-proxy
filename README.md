@@ -120,14 +120,17 @@ routing to a provider that answers the check natively still works.
 ### Classifier configuration
 
 - **`--classifier-upstream`** is either the name of one of the `--upstream`
-  entries or a base URL. The base URL should include the version segment
-  (`https://api.openai.com/v1`), matching the `--upstream` convention; the
-  protocol endpoint is appended to it. When omitted, the `"default"` upstream
+  entries or a base URL. A named upstream's URL is used as the base, just as
+  it is for forwarded requests. A `/v1` version segment is added when the base
+  does not already end with one (so both `http://host:1234` and
+  `https://api.openai.com/v1` work). When omitted, the `"default"` upstream
   (or the only upstream) is used.
 - **`--classifier-protocol openai`** (the default) posts to
-  `{base}/chat/completions` and reads `choices[0].message.content`.
-- **`--classifier-protocol anthropic`** posts to `{base}/messages` and reads
-  the text blocks of `content`.
+  `{base}/v1/chat/completions` (or `{base}/chat/completions` when the base
+  already ends with `/v1`) and reads `choices[0].message.content`.
+- **`--classifier-protocol anthropic`** posts to `{base}/v1/messages` (or
+  `{base}/messages` when the base already ends with `/v1`) and reads the text
+  blocks of `content`.
 - **`--classifier-api-key`** is optional. Without it, the incoming request's
   `Authorization`, `x-api-key` and `anthropic-version` headers are reused for
   the classifier call only when the classifier upstream has the same origin
