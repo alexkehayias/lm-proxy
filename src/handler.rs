@@ -1,6 +1,6 @@
 use crate::{
     auto_mode,
-    config::{ClassifierConfig, Config, MetricsConfig, Upstream},
+    config::{ClassifierConfig, ClassifierProtocol, Config, MetricsConfig, Upstream},
     models, signing,
 };
 use axum::{
@@ -80,8 +80,9 @@ impl ProxyService {
         } else {
             None
         };
+        let upstream_supports_safeguards = auto_mode::upstream_supports_safeguards(&upstream.url);
         let classifier_active = auto_mode_request.is_some() && self.config.classifier.is_some();
-        if classifier_active && !auto_mode::upstream_supports_safeguards(&upstream.url) {
+        if classifier_active && !upstream_supports_safeguards {
             body_bytes = auto_mode::strip_safeguards(&body_bytes);
         }
         let classifier_auth = match &self.config.classifier {
@@ -93,6 +94,17 @@ impl ProxyService {
             }
             _ => auto_mode::ClassifierAuth::default(),
         };
+
+        if let Some(request) = &auto_mode_request {
+            log_approval_request(
+                &path,
+                upstream,
+                self.config.classifier.as_ref(),
+                upstream_supports_safeguards,
+                &classifier_auth,
+                request.messages.len(),
+            );
+        }
 
         let filtered_headers = filter_hop_by_hop_headers(headers);
         let upstream_response = self.send_upstream_request(method, &upstream_url, filtered_headers, body_bytes).await?;
@@ -401,6 +413,59 @@ impl ProxyService {
     fn post_metrics_if_configured(&self, usage: models::Usage) {
         post_metrics_async(self.client.clone(), self.config.metrics.clone(), usage);
     }
+}
+
+/// Log an incoming auto-mode approval request (a request carrying `safeguards`).
+///
+/// Records the resolved upstream and classifier configuration so misrouted
+/// classifier calls, wrong protocols, and dropped credentials are visible.
+fn log_approval_request(
+    path: &str,
+    upstream: &Upstream,
+    classifier: Option<&ClassifierConfig>,
+    upstream_supports_safeguards: bool,
+    classifier_auth: &auto_mode::ClassifierAuth,
+    messages: usize,
+) {
+    let Some(classifier) = classifier else {
+        tracing::info!(
+            "[APPROVAL] path={} upstream={} upstream_url={} classifier=disabled upstream_supports_safeguards={} messages={}",
+            path,
+            upstream.name,
+            upstream.url,
+            upstream_supports_safeguards,
+            messages,
+        );
+        return;
+    };
+
+    let protocol = match classifier.protocol {
+        ClassifierProtocol::OpenAi => "openai",
+        ClassifierProtocol::Anthropic => "anthropic",
+    };
+    let auth = if classifier.api_key.is_some() {
+        "api_key"
+    } else if !auto_mode::same_origin(&classifier.base_url, &upstream.url) {
+        "cross_origin"
+    } else if classifier_auth.authorization.is_some() || classifier_auth.x_api_key.is_some() {
+        "client_headers"
+    } else {
+        "missing_client_headers"
+    };
+
+    tracing::info!(
+        "[APPROVAL] path={} upstream={} upstream_url={} classifier_model={} classifier_protocol={} classifier_url={} classifier_timeout_secs={} classifier_auth={} upstream_supports_safeguards={} messages={}",
+        path,
+        upstream.name,
+        upstream.url,
+        classifier.model,
+        protocol,
+        auto_mode::classifier_url(classifier),
+        classifier.timeout.as_secs(),
+        auth,
+        upstream_supports_safeguards,
+        messages,
+    );
 }
 
 /// State for the auto-mode streaming transformer.
